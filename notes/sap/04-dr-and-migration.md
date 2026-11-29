@@ -206,7 +206,105 @@
 
 ## 4. W7-4 MGN / DMS·SCT / DataSync / Snow / Transfer Family
 
-（待学）
+> 一句话定位：W7-3 决定「怎么迁」，W7-4 是「用什么搬」。按搬的东西分：**服务器 → MGN，数据库 → DMS（+ SCT），文件 → DataSync / Transfer Family，带宽不够 → 离线设备**。
+
+### 4.1 AWS Application Migration Service（MGN）—— 服务器 Rehost
+
+| 步骤 | 做什么 |
+|---|---|
+| ① 装 agent | 每台源服务器装 **AWS Replication Agent**（VMware 也可以走 vCenter 的无 agent 复制） |
+| ② 持续复制 | **块级**持续复制到 AWS 的**暂存区（staging area）**子网：轻量复制服务器 + 低成本 EBS 卷 |
+| ③ 测试 | 启动**测试实例**验证，源服务器照常运行、复制不中断 |
+| ④ 切换（cutover） | 停源端写入 → 启动正式实例 → 改 DNS → **完成后停止复制、清理暂存区** |
+
+- 网络：源服务器 → 复制服务器 **TCP 1500**（数据），→ MGN 端点 **TCP 443**（控制）。可以走 DX / VPN，题目说「复制流量不能走公网」就配私有 IP
+- **启动后动作（post-launch actions）**：切换后自动跑 SSM 文档（装 CloudWatch agent、卸载旧的虚拟化工具等）
+- 和 DRS 的区别（W7-3 R1 已掌握）：MGN **一次性**，切完就停；DRS **长期**复制 + 演练 + 回切
+
+### 4.2 AWS DMS + SCT —— 数据库迁移
+
+**同构 vs 异构**：
+
+| | 同构（MySQL → Aurora MySQL、Oracle → RDS Oracle） | 异构（Oracle → Aurora PostgreSQL、SQL Server → MySQL） |
+|---|---|---|
+| Schema | 原样可用 | 先用 **SCT**（桌面工具）或 **DMS Schema Conversion**（控制台托管版）转换表结构、存储过程、视图；转不了的出**评估报告**标出需要人工改的部分 |
+| 数据 | DMS，或数据库原生工具 | DMS |
+
+**DMS 三种任务类型**：
+
+| 类型 | 用途 |
+|---|---|
+| Full load | 一次性全量，迁移期间源端要停写（或接受不一致） |
+| **Full load + CDC** | 先全量，再持续同步增量 → **停机时间最短**，SAP 最常考 |
+| CDC only | 全量已经用别的方式做完，只同步增量 |
+
+- 架构：**复制实例**（或 **DMS Serverless**，自动扩缩容）+ 源端点 + 目标端点。复制实例可以开 **Multi-AZ**
+- **CDC 前提**：源库要开日志 —— MySQL 开 binlog（`binlog_format=ROW`）、Oracle 开归档日志 + 补充日志、SQL Server 开 MS-CDC / MS-Replication
+- ⚠️ **DMS 只搬数据**：建表时只带主键，**不迁二级索引、存储过程、触发器、外键约束** → 同构也要先用原生工具导出 schema，或用 SCT
+- **数据验证（validation）**：DMS 任务可以开启逐行比对源和目标
+- **超大库初始加载**（几十 TB 级）：先用**原生备份**做全量 —— MySQL 用 **Percona XtraBackup → S3 → 还原为 Aurora MySQL**，SQL Server 用 `.bak` 经 S3 还原到 RDS，Oracle 用 Data Pump —— 再用 **DMS CDC only** 补增量。比 DMS 全量快得多
+- DMS 也能做**持续复制**（不只是迁移）：例如把 OLTP 库实时同步到 S3 / Redshift / Kinesis 做分析
+
+### 4.3 AWS DataSync —— 文件在线迁移
+
+| 项 | 内容 |
+|---|---|
+| 源 | 本地 **NFS / SMB / HDFS / 对象存储**，其他云（Azure Blob、GCS 等），以及 AWS 内部（S3 ↔ EFS ↔ FSx） |
+| 目标 | **S3（可直接写任意存储类）、EFS、FSx 全系列** |
+| agent | 本地源需要部署 **DataSync agent**（VMware / Hyper-V / KVM 虚拟机，或 Snowball Edge 上）；AWS ↔ AWS 不需要 agent |
+| 特性 | **增量**传输、**带宽限速**、**定时调度**、传输后**完整性校验**、保留权限和时间戳等元数据 |
+| 网络 | 公网（TLS）、或 DX：走 **VPC Interface Endpoint（PrivateLink）** 让流量不出私网 |
+
+**DataSync vs Storage Gateway**（经典对比）：
+- **DataSync**：**搬数据**（一次性迁移，或定时复制）。搬完本地可以下线
+- **Storage Gateway**：**长期混合访问**。本地应用继续用 NFS/SMB/iSCSI 读写，数据落在 AWS，本地留缓存
+- 组合用法：先用 DataSync 把存量搬上去，再用 File Gateway 让本地应用继续访问
+
+**DataSync vs S3 Transfer Acceleration / `aws s3 sync`**：DataSync 是托管服务，有调度、校验、限速、并行；脚本方式要自己处理重试和校验。题干出现「定期」「校验」「保留元数据」「NFS/SMB」→ DataSync
+
+### 4.4 离线传输：Snow 系列与带宽计算
+
+**先算带宽**（必会）：
+- **1 Gbps 跑满一天 ≈ 10.8 TB**，实际利用率按 80% 算 ≈ **8–9 TB/天**
+- 例：200 TB、500 Mbps 可用带宽 → 200 ÷ (10.8 × 0.5 × 0.8) ≈ **46 天**
+- 经验规则：在线传输超过**约一周**、且短期加不了带宽 → 考虑离线
+
+| 设备 | 定位 | 状态 |
+|---|---|---|
+| **Snowball Edge Storage Optimized** | 大容量离线迁移（约 210 TB），可在设备上跑 DataSync agent | 2025 年起**不再对新客户开放** |
+| Snowball Edge Compute Optimized | 边缘计算（断网环境跑 EC2） | 同上 |
+| Snowcone / Snowmobile | 小型便携 / 艾字节级卡车 | **已停止提供** |
+| **AWS Data Transfer Terminal** | 把自己的存储设备带到 AWS 的物理站点，**高速直连上传** | 2024 年推出，Snow 的替代方案之一 |
+
+> ⚠️ 服务变化：Snow 系列在 2024–2025 年大幅收缩，AWS 推荐用 DataSync（在线）、Data Transfer Terminal（离线）或 Outposts（边缘计算）替代。**考题里可能仍然出现 Snowball**，按传统逻辑答：带宽不够 + 数据量大 → Snowball Edge。
+>
+> 组合模式：**离线做全量 + 在线补增量**。例如数据库：Snowball 搬全量备份 → DMS CDC 同步迁移期间的变化；文件：Snowball 搬存量 → DataSync 同步增量。
+
+### 4.5 AWS Transfer Family —— 托管 SFTP / FTPS / FTP / AS2
+
+- 场景：**外部合作伙伴**习惯用 SFTP 推送文件，**不能要求他们改客户端**，后端想换成 S3 / EFS
+- 后端存储：**S3 或 EFS**
+- 身份认证：服务自管（SSH 公钥）、**AWS Managed Microsoft AD**、**自定义 IdP**（Lambda / API Gateway 对接已有用户库）
+- 端点类型：**公网**，或 **VPC 端点**（可绑 **Elastic IP** 对外暴露 + **安全组**限制来源 IP，满足「只允许合作伙伴 IP 白名单」）
+  - ⚠️ **FTP（明文）只能用 VPC 内部端点**，不能对公网开放
+- 保留原域名：Route 53 把 `sftp.example.com` 指到 Transfer 端点，合作伙伴无感切换
+- **托管工作流（managed workflows）**：文件上传后自动复制、打标签、解密、调用 Lambda 处理
+- **SFTP Connectors**：反方向 —— 从 AWS **主动推送 / 拉取**合作伙伴的 SFTP 服务器
+- **AS2**：B2B EDI 场景（零售、供应链），带签名和回执（MDN）
+
+### 4.6 选型总表
+
+| 题干信号 | 选 |
+|---|---|
+| 服务器原样搬、停机最短、不改应用 | **MGN** |
+| 数据库迁移、停机最短 | **DMS full load + CDC** |
+| 异构数据库、存储过程要转换 | **SCT / DMS Schema Conversion** + DMS |
+| 几十 TB 的 MySQL 迁 Aurora | **XtraBackup → S3 → Aurora**，再 DMS CDC |
+| NFS/SMB 文件迁到 S3/EFS/FSx，要校验、定时、限速 | **DataSync** |
+| 迁完本地应用还要继续访问 | **Storage Gateway**（File Gateway） |
+| 带宽算下来要几个月 | **离线设备**（Snowball Edge / Data Transfer Terminal） |
+| 合作伙伴 SFTP 不改客户端、后端改 S3 | **Transfer Family** |
+| 所有迁移进度统一看板 | **Migration Hub**（只追踪） |
 
 ---
 
@@ -307,3 +405,29 @@
 - R1.（W7-2 Q3 错）MGN 和 DRS 用同一套复制技术，区别在哪？题干出现什么词时选 DRS？
 - R2.（W7-2 Q1 没说清）Aurora Global Database 的 Failover 为什么可能丢数据？Switchover 为什么不会？
 - R3.（W5 错 3 次）给开发者授予创建角色的权限、并用权限边界限制他们时，还必须禁止哪个操作？不禁止会怎样？
+
+**W7-4 检查题（2026-11-29 出）**
+
+1. 公司要把本地 Oracle（8 TB，有大量 PL/SQL 存储过程）迁到 Aurora PostgreSQL，切换时业务停机不能超过 30 分钟。按顺序写出用到的工具和步骤。如果只用 DMS，会缺什么？
+2. 本地 NAS（NFS）有 300 TB 文件，专线 1 Gbps，迁移期间只能用一半带宽，要求 3 周内完成迁移。迁完后本地还有几个老应用要继续通过 NFS 读写其中一部分数据。先算出纯在线传输要多少天，再选方案：
+   - A. DataSync 全量 + 增量传输，配置带宽限速为 500 Mbps
+   - B. Snowball Edge 搬存量，DataSync 同步迁移期间的增量，迁完后部署 S3 File Gateway 给本地应用访问
+   - C. 部署 Storage Gateway Volume Gateway，把 NAS 数据逐步上传到 AWS
+   - D. 用 `aws s3 sync` 多线程并行上传，开启 S3 Transfer Acceleration
+   选哪个？其他三个分别错在哪？
+3. 40 家合作伙伴每天通过 SFTP 往公司本地的 SFTP 服务器推送订单文件。现在要迁到 AWS：合作伙伴的客户端、连接域名、SSH 密钥都不能变；只允许合作伙伴的固定 IP 访问；文件到达后要自动触发后续处理。怎么设计？
+4. 金融公司用 MGN 迁移 150 台服务器，安全部门要求复制流量不能经过公网（已有 DX）。
+   - (a) 复制流量的网络要怎么配？源服务器需要放通哪两个端口、分别通向哪里？
+   - (b) 正式切换之前，怎么在不影响生产的前提下验证迁移后的实例能正常运行？
+   - (c) 切换后要给所有新实例自动装 CloudWatch agent，用 MGN 的什么功能？
+
+**同时出的复习题**
+
+- R1.（W7-3 Q3 五错四）下面五个应用分别属于 7R 中的哪一种？
+  - a. 自建 Jenkins 原样搬到 EC2，配置和插件都不变
+  - b. 自建 PostgreSQL 迁到 Aurora PostgreSQL，应用只改连接串
+  - c. 自建工单系统，换成 ServiceNow
+  - d. 去年刚花大价钱升级完的本地 SAP 系统，硬件折旧期还有 3 年
+  - e. 把订单模块拆成 Lambda + DynamoDB，其他模块暂时不动
+- R2.（W7-3 Q2 理由不准）ADS 的 Agentless Collector 有哪两处限制，导致它画不出混合环境（VMware + 物理机）的依赖关系？
+- R3.（权限边界，已错 4 次）开发者可以创建角色，用权限边界限制他们。写出完整的三条控制措施，并说明漏掉其中「摘边界」那条会发生什么。
