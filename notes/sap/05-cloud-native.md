@@ -150,7 +150,118 @@ MSK / 自建 Kafka / Amazon MQ
 
 ---
 
-## 2. W8-2 容器：EKS 网络 / ECS 进阶（待讲）
+## 2. W8-2 容器：EKS 网络 / ECS 进阶
+
+> 一句话定位：SAP 不考「容器是什么」，考的是四件事：**Pod 把 IP 用光了怎么办**、**Pod / 任务怎么拿到最小权限**、**私有子网里怎么拉镜像**、**跨账户的服务之间怎么互相调用**。
+
+### 2.1 EKS 网络：VPC CNI 和 IP 耗尽
+
+EKS 默认用 **Amazon VPC CNI**：**每个 Pod 都直接拿一个 VPC 子网里的真实 IP**。好处是 Pod 能被 VPC 里任何地方直接访问，安全组和流日志都能用；坏处是 **Pod 越多，子网 IP 消耗越快**。
+
+| 问题 | 方案 | 要点 |
+|---|---|---|
+| **单个节点能跑的 Pod 太少**（受实例 ENI 数 × 每 ENI 的 IP 数限制） | **前缀委派（Prefix Delegation）** | 每个 ENI 槽位分配一个 `/28` 前缀（16 个 IP），而不是 1 个 IP。只支持 Nitro 实例。⚠️ **IP 还是从同一个子网里拿**，提高的是节点密度，**解决不了子网本身不够大的问题** |
+| **整个 VPC 的 IP 不够**（公司内网地址段紧张，不能再要大段） | **自定义网络（Custom Networking）+ 辅助 CIDR** | 给 VPC 加一个辅助 CIDR，通常用 **`100.64.0.0/10`**（CG-NAT 地址段，不会和企业内网冲突），用 `ENIConfig` 让 **Pod 用辅助 CIDR 的子网，节点仍用主 CIDR**。Pod 访问 VPC 外（本地机房）时 **SNAT 成节点 IP**，所以本地网络完全不用知道 100.64 |
+| 彻底不想管 IPv4 | **IPv6 集群** | Pod 拿 IPv6 地址，几乎不会耗尽。访问 IPv4 服务时走节点的 IPv4 做 NAT。只能在**新建集群时**选 |
+
+- **Pod 安全组（Security Groups for Pods）**：给单个 Pod 绑定安全组（通过 branch ENI，要求 Nitro 实例）。识别信号：「**只有某个 Pod** 能访问 RDS，同一节点上的其他 Pod 不行」。默认情况下 Pod 继承的是**节点**的安全组
+- **Kubernetes NetworkPolicy**：Pod 之间的四层访问控制，VPC CNI 已原生支持。安全组管「Pod 到 AWS 资源」，NetworkPolicy 管「Pod 到 Pod」
+
+### 2.2 EKS 入口流量：AWS Load Balancer Controller
+
+| Kubernetes 资源 | 创建出来的 | 层 |
+|---|---|---|
+| `Ingress` | **ALB** | 七层，按路径/主机名路由 |
+| `Service` 类型 `LoadBalancer` | **NLB** | 四层，固定 IP、TCP/UDP |
+
+- **目标类型**：`ip` 模式直接把 **Pod IP** 注册进目标组（Fargate 上**只能用 ip 模式**）；`instance` 模式注册的是节点，流量先到 NodePort 再转给 Pod，多一跳
+- 多个 Ingress 可以通过 **IngressGroup** 共用一个 ALB，省钱
+
+### 2.3 EKS 身份：Pod 怎么拿 AWS 权限，人怎么访问集群
+
+**Pod → AWS（重点）**
+
+| 方式 | 机制 | 评价 |
+|---|---|---|
+| 节点 IAM 角色 | 节点上所有 Pod 共用 | ❌ **违反最小权限**，考试里永远是错项 |
+| 把 Access Key 放进 Kubernetes Secret | 长期凭证 | ❌ 永远是错项 |
+| **IRSA**（IAM Roles for Service Accounts） | 集群的 **OIDC 提供商** + 角色信任策略里写死集群 OIDC 和 ServiceAccount | ✅ 老方案。**每个集群要单独建 OIDC 提供商、改信任策略**，集群多了很麻烦 |
+| **EKS Pod Identity** | 装 Pod Identity Agent 插件，用 EKS API 把「ServiceAccount ↔ IAM 角色」关联起来 | ✅ **新方案**。信任主体统一是 `pods.eks.amazonaws.com`，**同一个角色可以给多个集群复用，不用管 OIDC**；支持会话标签做 ABAC |
+
+识别信号：「几十个集群 / 频繁新建集群 / 减少运维」→ **Pod Identity**。
+
+**人 → 集群（kubectl 权限）**
+- 老方式：`aws-auth` ConfigMap，手改 YAML，改错了可能把自己锁在外面
+- 新方式：**EKS 访问条目（Access Entries）**，通过 EKS API / IaC 管理 IAM 主体 → Kubernetes 权限的映射，配合**访问策略**（如 `AmazonEKSClusterAdminPolicy`）。题干说「集中管理 / 用 API 管理 / 避免 ConfigMap 配置错误」→ Access Entries
+
+### 2.4 EKS 计算选项
+
+| 选项 | 适合 | 限制 / 要点 |
+|---|---|---|
+| **托管节点组** | 常规工作负载 | AWS 管 AMI 升级和节点滚动替换 |
+| **Karpenter** | 节点要**快速、按需、混合实例类型**伸缩，大量用 Spot | 直接看待调度的 Pod 需求去开最合适的实例，比 Cluster Autoscaler 快、更省 |
+| **Fargate** | 不想管节点，隔离要求高（每个 Pod 一台 microVM） | ❌ **不支持 DaemonSet、特权容器、GPU、hostNetwork**；存储只能用 **EFS**（不支持 EBS）；负载均衡只能用 ip 模式 |
+| **EKS Auto Mode** | 节点、伸缩、负载均衡器、存储驱动全托管 | 2024 年底推出，背后是 Karpenter。题干说「最少运维地管理 EKS 计算」可以考虑 |
+| **EKS Hybrid Nodes / EKS Anywhere** | 节点在本地机房 | Hybrid Nodes：**控制面在 AWS**，本地机器当工作节点；EKS Anywhere：**控制面和节点都在本地** |
+
+### 2.5 ECS 进阶
+
+**两种 IAM 角色（经典陷阱）**
+
+| 角色 | 谁用 | 干什么 |
+|---|---|---|
+| **任务执行角色（Task Execution Role）** | **ECS 代理 / Fargate 平台** | **拉 ECR 镜像、写 CloudWatch Logs、在启动时取 Secrets Manager / SSM 参数注入成环境变量** |
+| **任务角色（Task Role）** | **容器里的应用代码** | 应用运行时调 S3、DynamoDB 等 |
+
+口诀：**启动前的事归执行角色，启动后应用自己做的事归任务角色**。报错 `CannotPullContainerError` 或启动时取不到 secret → 查执行角色（以及网络）。
+
+**网络模式**
+- **`awsvpc`**：**每个任务一个 ENI、自己的私有 IP、自己的安全组**。Fargate **只能用** awsvpc。EC2 启动类型上 ENI 数量会限制任务密度 → 开 **ENI Trunking** 提高密度
+- `bridge`：Docker 虚拟网桥 + 动态端口映射（配 ALB 动态端口）
+- `host`：直接用宿主机网络，同一端口一台主机只能跑一个任务
+
+**私有子网（无 NAT）里跑 Fargate 要哪些 VPC 端点**
+- `com.amazonaws.<region>.ecr.api` + `ecr.dkr`（接口端点）
+- **S3 网关端点**（ECR 镜像层实际存在 S3 里，**最常被漏掉**）
+- `logs`（用 awslogs 驱动时）
+- 用到 Secrets Manager / SSM 参数时，再加 `secretsmanager` / `ssm`
+
+**容量提供程序（Capacity Provider）策略**
+- `base`：先在这个提供程序上放满的最少任务数（只能有一个提供程序设 base）
+- `weight`：base 满足之后，剩下的任务按权重比例分配
+- 例：Fargate `base=2, weight=1`，Fargate Spot `weight=3`，跑 10 个任务 → 先放 2 个在 Fargate，剩下 8 个按 1:3 分 → Fargate 共 4 个、Spot 6 个
+- **Fargate Spot** 中断前 **2 分钟**发 SIGTERM，应用要能优雅退出
+- EC2 启动类型用 **ASG 容量提供程序 + 托管伸缩**：ECS 按任务需求自动扩缩 ASG
+
+**部署**
+- 滚动更新 + **部署断路器（Deployment Circuit Breaker）**：新任务一直起不来时自动停止部署并**回滚**
+- 蓝绿：传统做法用 **CodeDeploy**（流量切换、测试监听器、线性/金丝雀）；2025 年起 ECS **原生支持蓝绿部署**，不再必须接 CodeDeploy
+
+### 2.6 服务之间怎么互相找到、互相调用
+
+| 方案 | 范围 | 要点 |
+|---|---|---|
+| **Cloud Map** | 服务注册与发现（DNS / API） | 只负责「找到对方地址」 |
+| **ECS Service Connect** | **ECS 内部**服务间通信 | 基于 Cloud Map，自动注入代理，提供重试、超时、流量指标，不用自己维护 sidecar |
+| **App Mesh** | — | ⚠️ **已于 2026 年 9 月停止服务**，迁移到 Service Connect 或 VPC Lattice。看到它当新方案的选项一律排除 |
+| **VPC Lattice** | **跨 VPC、跨账户**的服务网络 | 后端可以是 **ECS、EKS、Lambda、EC2、IP**；**支持 IAM 认证策略**（服务级授权）；**CIDR 重叠也能用**；不需要 TGW / 对等连接；通过 RAM 共享服务网络 |
+
+识别信号：「多账户、多种计算平台的微服务互相调用 + IAM 授权 + 地址重叠 + 最少网络配置」→ **VPC Lattice**。
+
+### 2.7 选型速查
+
+| 题干信号 | 答案 |
+|---|---|
+| 已经在用 Kubernetes / 要多云一致 / 要用 Helm 等 K8s 生态 | **EKS** |
+| 只想跑容器、AWS 原生、团队没有 K8s 经验 | **ECS** |
+| 不想管服务器 | 再加 **Fargate** |
+| 子网 IP 不够、内网地址段紧张 | EKS **自定义网络 + 100.64 辅助 CIDR** |
+| 单节点 Pod 数受限 | **前缀委派** |
+| Pod 级最小权限、多集群 | **EKS Pod Identity**（单集群老方案 IRSA） |
+| 只允许某个 Pod 访问 RDS | **Pod 安全组** |
+| 容器拉不到镜像 | 执行角色权限 + ECR 端点 + **S3 网关端点** |
+| 跨账户服务互调 + IAM 授权 | **VPC Lattice** |
+| 批量容器作业、按队列调度 | **AWS Batch**（底层可以是 ECS/EKS/Fargate） |
 
 ---
 
@@ -160,7 +271,7 @@ MSK / 自建 Kafka / Amazon MQ
 
 ## 4. 我的失分点（W8）
 
-### W8-1 检查题批改（Q1 于 12-11、Q2–Q4 + R1–R2 于 12-13 作答，R3–R4 待答）
+### W8-1 检查题批改（Q1 于 12-11、其余于 12-13 作答，已全部批改）
 
 **Q1 Step Functions 订单流程**：(a)(b) 对，(c) 只答对一半
 
@@ -207,14 +318,16 @@ MSK / 自建 Kafka / Amazon MQ
 - 正确算法：200 TB × 8 = 1600 Tb = 1.6 × 10¹⁵ bit；有效带宽 1 Gbps × 80% = 8 × 10⁸ bit/s；1.6 × 10¹⁵ ÷ 8 × 10⁸ = 2 × 10⁶ 秒 ≈ **23 天**
 - 记个经验值：**1 Gbps 跑满约 10 TB/天，按 80% 算约 8.6 TB/天**
 
-**R3、R4**：未作答（消息被中断），下次继续
+**R3 ADS Agentless Collector**（12-13 作答）：✅ 两处限制都答到了：① 只能通过 **vCenter** 采集 **VMware 虚拟机**，物理机和其他虚拟化平台都采集不了（要用 Discovery Agent）② 拿不到 VM **内部的进程和网络连接**，所以画不出服务器之间的依赖关系。前两次都只答了一半，这次完整，**移出轮换**
+
+**R4 DMS 不迁什么**：✅ 二级索引、外键、CHECK 约束、视图、存储过程、函数、触发器、序列都列全了；同构用原生工具（如 `pg_dump --schema-only`、`mysqldump --no-data`），异构用 **SCT**。🔸 可以补一点：**用户和权限**也不会迁
 
 
 ---
 
 ## 5. 自测题（不写答案）
 
-**W8-1 检查题（2026-11-30 出；Q1–Q4、R1–R2 已批改，见第 4 节；R3–R4 待答）**
+**W8-1 检查题（2026-11-30 出；已全部批改，见第 4 节）**
 
 1. 电商订单流程：预留库存 → 调用第三方支付 → 金额超过 100 万日元时等财务人工审批（最长 3 天）→ 创建物流单。如果创建物流单失败，必须退款并释放库存。
    - (a) 用 Step Functions 的哪种工作流类型？为什么另一种不行？
@@ -242,3 +355,32 @@ MSK / 自建 Kafka / Amazon MQ
 - R2.（W7-4 Q2 计算偏乐观）200 TB 数据，1 Gbps 专线全部可用，纯在线传输大约要多少天？写出算式。
 - R3.（W7-3 Q2、W7-4 R2 两次只答一半）ADS 的 Agentless Collector 有哪两处限制？
 - R4.（W7-4 Q1）只用 DMS 迁移数据库时，目标库里会缺哪些对象？用什么补？
+
+**W8-2 检查题（2026-12-13 出）**
+
+1. 某公司的 EKS 集群在 VPC `10.20.0.0/16` 里，这个地址段是网络团队从企业内网统一分配的，不能再要新的段。节点子网都是 `/24`，随着 Pod 数量增长，子网 IP 快用完了，新 Pod 一直处于 Pending。Pod 需要访问本地机房的数据库，但本地机房不需要主动访问 Pod。
+   - (a) 为什么 Pod 会把子网 IP 用完？
+   - (b) 有人提议开启前缀委派，能解决这个问题吗？为什么？
+   - (c) 你的方案是什么？Pod 访问本地数据库时，本地看到的源 IP 是什么？
+2. 一个账户里有 30 个 EKS 集群，而且每个月都会新建几个。各个应用的 Pod 需要访问不同的 S3 桶和 DynamoDB 表。现在的做法是把所有权限都加在节点 IAM 角色上。要求做到 Pod 级最小权限，并且新建集群时的配置工作尽量少。
+   - A. 每个应用建一个 IAM 用户，把 Access Key 存到 Kubernetes Secret 里，Pod 启动时挂载
+   - B. 为每个集群创建 OIDC 提供商，用 IRSA 给每个 ServiceAccount 绑定 IAM 角色
+   - C. 安装 EKS Pod Identity Agent，用 Pod Identity 关联把 ServiceAccount 绑定到 IAM 角色
+   - D. 给需要访问 S3 的 Pod 配置 Pod 安全组，只允许访问 S3 的前缀列表
+   选哪个？其他三个分别错在哪？
+3. 一个 ECS Fargate 服务部署在**没有 NAT 网关**的私有子网里，镜像在同区域的 ECR。部署后任务起不来，报 `CannotPullContainerError`。修好之后，任务能启动了，但应用代码运行时读 S3 桶报 `AccessDenied`。
+   - (a) 要让任务拉到镜像，网络上需要哪几个 VPC 端点？
+   - (b) 拉镜像的权限和读 S3 的权限，分别应该加在哪个角色上？
+   - (c) 这个服务想用 Fargate Spot 省钱，但至少要有 2 个任务一直跑在普通 Fargate 上，剩下的 1/4 放 Fargate、3/4 放 Spot。容量提供程序策略怎么配？跑 10 个任务时各放几个？
+4. 一家公司有 3 个业务账户：A 账户的服务跑在 ECS，B 账户跑在 EKS，C 账户是 Lambda。服务之间要互相调用，要求：只有被授权的调用方 IAM 角色才能调用某个服务；三个 VPC 的 CIDR 有重叠；网络团队不想维护路由表和对等连接。
+   - A. Transit Gateway 连接三个 VPC，用安全组限制来源
+   - B. 每个服务前面放 NLB，用 PrivateLink 端点服务分别暴露给其他账户
+   - C. VPC Lattice：建服务网络，用 RAM 共享给三个账户，各服务注册为 Lattice 服务，用认证策略限制调用方
+   - D. 三个 VPC 两两建 VPC 对等连接，用 ECS Service Connect 做服务发现
+   选哪个？其他三个分别错在哪？
+
+**同时出的复习题**
+
+- R1.（W8-1 Q2 理由有误）SNS 能不能按消息内容过滤？Amazon Data Firehose 能直接用哪几种数据源？
+- R2.（W8-1 Q3(b) 没答到点）用 SQS 触发 Lambda 并且要限制处理速度时，为什么优先用 SQS 事件源的「最大并发」，而不是只靠预留并发？
+- R3.（W8-1 R2 没乘 80%）50 TB 数据，500 Mbps 专线，按 80% 利用率算，纯在线传输大约要多少天？写出算式。
