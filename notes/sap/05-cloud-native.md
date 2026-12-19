@@ -265,7 +265,113 @@ EKS 默认用 **Amazon VPC CNI**：**每个 Pod 都直接拿一个 VPC 子网里
 
 ---
 
-## 3. W8-3 数据湖仓：Lake Formation / S3 Tables（待讲）
+## 3. W8-3 数据湖仓：Lake Formation / S3 Tables
+
+> 一句话定位：SAP 考数据湖，考的不是 Spark 怎么写，而是：**很多团队、很多账户共用一个数据湖时，怎么做细粒度授权**；**湖上怎么做更新和删除**；**怎么少写 ETL**。
+
+### 3.1 AWS 数据湖的基本结构
+
+```
+数据源 ──采集──▶ S3（raw → cleaned → curated 分层）
+                   │
+         Glue Data Catalog（表结构的元数据，爬虫自动发现）
+                   │
+     Lake Formation（统一授权）
+                   │
+  查询：Athena / Redshift Spectrum / EMR / Glue / QuickSight
+```
+
+- **Glue Data Catalog** 只存元数据（库、表、列、分区、数据在 S3 的位置），数据本身还在 S3
+- **采集方式选型**：
+
+| 来源 | 选 |
+|---|---|
+| SaaS（Salesforce、SAP、Slack 等）定时拉数据 | **AppFlow** |
+| 流数据近实时落湖，不写代码 | **Amazon Data Firehose**（可以直接写 **Iceberg 表 / S3 Tables**） |
+| 关系库持续同步变更（CDC） | **DMS** → S3 |
+| 批量 ETL，不想管集群 | **Glue ETL**（Serverless Spark） |
+| 大规模、长期运行、要自定义框架或大量用 Spot | **EMR**（EC2 / EKS / Serverless） |
+
+### 3.2 Lake Formation：数据湖的统一授权
+
+**为什么不用 S3 桶策略 + IAM 就够了？**
+- 桶策略和 IAM 只能控制到**对象 / 前缀**，控制不了「这张表的某一列」「某几行」
+- 团队、账户一多，桶策略会膨胀到无法维护（还有 20 KB 大小上限）
+
+**Lake Formation 能做的**
+
+| 能力 | 说明 |
+|---|---|
+| **细粒度授权** | 库 / 表 / **列** / **行** / **单元格**级别。行级和单元格级用**数据过滤器（Data Filter）** |
+| **LF-Tags（基于标签的授权）** | 给库、表、列打标签（如 `classification=PII`、`region=APAC`），按标签授权。**新表只要打上标签就自动生效**，不用逐表授权。题干说「表越来越多 / 授权要能扩展」→ LF-Tags |
+| **跨账户共享** | 把表或 LF-Tag 授权给其他账户（底层用 RAM），**数据不复制** |
+| **凭证代发（Credential Vending）** | Athena、Redshift Spectrum、EMR、Glue 查询时，由 Lake Formation 发放临时凭证去读 S3，用户本身**不需要 S3 权限** |
+
+- 使用前要先把 S3 位置**注册（Register）**到 Lake Formation
+- **混合访问模式（Hybrid Access Mode）**：已有的 IAM/桶策略访问方式保持不变，新的使用者逐步切到 Lake Formation 授权，适合迁移期
+- 审计：所有数据访问都在 **CloudTrail** 里
+
+**数据网格（Data Mesh）多账户结构**（SAP 高频）
+- **生产者账户**：各业务团队拥有并维护自己的数据
+- **中央治理账户**：统一的 Data Catalog + Lake Formation 授权
+- **消费者账户**：被授权后，通过资源链接（Resource Link）查询，数据不复制
+- 业务层面的数据目录、订阅审批流程 → **Amazon DataZone**（现在整合进 **SageMaker Unified Studio**）
+
+### 3.3 开放表格式：湖上也能做更新、删除
+
+普通 Parquet 文件**不能改单行**：要删一个用户的数据，只能把整个文件或分区重写一遍。
+
+**Apache Iceberg**（Hudi、Delta Lake 同类，AWS 主推 Iceberg）带来：
+- **ACID 事务**：并发写入不会读到一半的数据
+- **行级 `UPDATE` / `DELETE` / `MERGE`**：识别信号是「**GDPR 删除某个用户的数据**」「CDC 数据要 upsert 进湖」
+- **时间旅行（Time Travel）**：查询过去某个快照的数据，可以回滚
+- **Schema 演进**：加列、改列名，不用重写数据
+- Athena、EMR、Glue、Redshift 都能读写 Iceberg
+
+**代价**：要定期做**小文件合并（Compaction）**、**过期快照清理**、**孤儿文件删除**，否则查询越来越慢、存储越来越贵。
+
+### 3.4 S3 Tables：托管的 Iceberg
+
+2024 年底推出。**专门存 Iceberg 表的「表桶（Table Bucket）」**。
+
+| | 自己在普通 S3 桶上管 Iceberg | **S3 Tables** |
+|---|---|---|
+| 小文件合并 | 自己跑 Glue / EMR 作业 | ✅ **自动** |
+| 快照过期、孤儿文件清理 | 自己做 | ✅ **自动** |
+| 性能 | 普通 | 查询更快、每秒事务数更高（官方称最高约 3 倍查询性能、10 倍 TPS） |
+| 授权 | 桶策略 / Lake Formation | 表级的 IAM 资源策略；接入 Glue Data Catalog 后由 **Lake Formation** 统一授权 |
+| 查询 | — | Athena、Redshift、EMR、Firehose 等通过 Glue Data Catalog 集成访问 |
+
+识别信号：「Iceberg + **减少维护工作 / 不想自己跑 compaction**」→ **S3 Tables**。
+
+- **S3 Metadata**：自动把普通桶里**对象的元数据**（键、大小、标签、上传时间等）记成 S3 Tables 里的表，可以用 SQL 查「哪些对象是某天上传的、带某个标签」。识别信号：「要查询几十亿个对象的元数据，不想自己维护索引」
+
+### 3.5 湖仓一体：Redshift 相关的三个考点
+
+| 功能 | 解决什么 | 识别信号 |
+|---|---|---|
+| **Redshift Spectrum** | Redshift 直接查 S3 上的数据，不用先加载 | 「热数据在 Redshift，历史冷数据在 S3，要一起 JOIN」 |
+| **Zero-ETL 集成** | **Aurora / RDS / DynamoDB → Redshift** 近实时自动同步，**不用搭 ETL 管道** | 「OLTP 数据要近实时进数仓，减少 ETL 维护」 |
+| **Redshift 数据共享（Data Sharing）** | 集群之间、**跨账户、跨区域**共享实时数据，**不复制** | 「另一个团队/账户要查同一份数仓数据，不能复制、要实时」 |
+
+- **Athena 联合查询（Federated Query）**：用 Lambda 连接器查 RDS、DynamoDB、本地数据库等，**一条 SQL 跨多个数据源**。适合临时、低频的查询，不适合高频大报表
+- **SageMaker Lakehouse**：把 S3 数据湖和 Redshift 数据仓统一成 Iceberg 兼容的访问方式，权限统一用 Lake Formation
+
+### 3.6 选型速查
+
+| 题干信号 | 答案 |
+|---|---|
+| 列级 / 行级权限，隐藏 PII 列，某团队只看某区域 | **Lake Formation**（列权限 + 数据过滤器） |
+| 表越来越多，授权要能扩展 | **LF-Tags** |
+| 跨账户共享数据湖，不复制数据 | **Lake Formation 跨账户授权** |
+| 多个业务域各自管数据、中央统一治理 | **Data Mesh**：生产者账户 + 中央治理账户 + 消费者账户 |
+| 湖上要删除单个用户（GDPR）、CDC upsert、时间旅行 | **Apache Iceberg** |
+| Iceberg 还要少维护 | **S3 Tables** |
+| 偶尔查 S3 上的日志，按查询付费 | **Athena** |
+| 长期运行的大规模 Spark，自定义框架，用 Spot | **EMR** |
+| Aurora 数据近实时进 Redshift，不想维护 ETL | **Zero-ETL** |
+| 另一个账户的 Redshift 要查同一份数据 | **Redshift 数据共享** |
+| SaaS 数据定时拉到 S3 | **AppFlow** |
 
 ---
 
@@ -322,6 +428,43 @@ EKS 默认用 **Amazon VPC CNI**：**每个 Pod 都直接拿一个 VPC 子网里
 
 **R4 DMS 不迁什么**：✅ 二级索引、外键、CHECK 约束、视图、存储过程、函数、触发器、序列都列全了；同构用原生工具（如 `pg_dump --schema-only`、`mysqldump --no-data`），异构用 **SCT**。🔸 可以补一点：**用户和权限**也不会迁
 
+### W8-2 检查题批改（2026-12-19 作答）
+
+**Q1 EKS IP 耗尽**：✅ 三问都对
+
+- (a) ✅ 🔸 可以再补一点：VPC CNI 会给每个节点**预热一批空闲 IP / ENI**（`WARM_ENI_TARGET`），所以 IP 消耗比实际 Pod 数还要多
+- (b) ✅ 结论说清楚了：能提高单节点密度，但**创造不了新的地址空间**，所以解决不了这道题的问题
+- (c) ✅ 🔸 答题时把具体地址段写出来更好：辅助 CIDR 用 **`100.64.0.0/10`**，通过 **`ENIConfig`** 让 Pod 用新子网；源 IP 是**节点的主 IP**（SNAT）
+
+**Q2 Pod Identity**：✅ 选 C，三个错项都讲清楚了
+
+- A 🔸 「传统长期密钥」可以说得更具体：长期凭证要手动轮换、泄露风险高，而且 Kubernetes Secret 默认只是 base64 编码，没有加密
+- B、D ✅ 讲得很到位。D「安全组管网络、不管 IAM 权限」这个区分正是考点
+
+**Q3 ECS 私有子网 + 两个角色**：✅ 三问都对
+
+- (a) ✅ 三个端点全对，而且说出了各自的作用。🔸 S3 网关端点要**关联到任务所在子网的路由表**才生效；用 awslogs 驱动的话还需要 `logs` 接口端点
+- (b) ✅
+- (c) ✅ 数量算对了（Fargate 4 个、Spot 6 个）。🔸 题目问的是「策略怎么配」，要写出 base 配在哪一个提供程序上：`FARGATE base=2 weight=1`，`FARGATE_SPOT weight=3`（base 只能配在一个提供程序上）
+
+**Q4 VPC Lattice**：⚠️ 选对 C，D 漏了最硬的那条理由
+
+- A ✅ CIDR 重叠没法路由，安全组也不是 IAM 授权，两点都对
+- B ⚠️ 理由对，但还可以补两点：① PrivateLink 其实**能容忍 CIDR 重叠**（这一点它没问题），它的问题是**规模**：每个服务一个 NLB + 端点服务，每个调用方账户都要建接口端点，服务一多数量就爆炸 ② Lambda 不能直接当 NLB 的目标
+- D ⚠️ 只说了「题目不想要」，漏了硬伤：**CIDR 重叠的 VPC 根本建不了对等连接**。另外对等连接不传递，三个 VPC 要两两连接
+- 📌 **CIDR 重叠时各方案能不能用**：VPC 对等连接 ❌ 建不了；TGW ❌ 路由冲突；**PrivateLink ✅；VPC Lattice ✅**
+
+**R1 SNS 过滤 / Firehose 数据源**：✅ 都对，上次的错误纠正过来了
+
+**R2 SQS 最大并发 vs 预留并发**：❌ **第二次没答到点**
+
+- 你答的「不会预留账户级并发」是一个附带好处，但**不是核心原因**
+- 核心原因（必须能说出这条因果链）：只用预留并发限速时，**SQS 轮询器不知道这个上限**，还会照常调用 Lambda → 超出的调用被**限流** → 消息回到队列，**接收次数 +1** → 次数到了 `maxReceiveCount`，**正常的消息被误送进 DLQ**
+- 最大并发是**轮询器自己就不超过上限**，所以根本不会发生限流
+- **继续留在轮换里**
+
+**R3 带宽计算**：✅ 这次乘了 80%，算出约 12 天。🔸 你用的是 1024 进制，按 1000 进制算约 11.6 天，两种都可以，考试里只看量级
+
 
 ---
 
@@ -356,7 +499,7 @@ EKS 默认用 **Amazon VPC CNI**：**每个 Pod 都直接拿一个 VPC 子网里
 - R3.（W7-3 Q2、W7-4 R2 两次只答一半）ADS 的 Agentless Collector 有哪两处限制？
 - R4.（W7-4 Q1）只用 DMS 迁移数据库时，目标库里会缺哪些对象？用什么补？
 
-**W8-2 检查题（2026-12-13 出）**
+**W8-2 检查题（2026-12-13 出；已于 12-19 批改，见第 4 节）**
 
 1. 某公司的 EKS 集群在 VPC `10.20.0.0/16` 里，这个地址段是网络团队从企业内网统一分配的，不能再要新的段。节点子网都是 `/24`，随着 Pod 数量增长，子网 IP 快用完了，新 Pod 一直处于 Pending。Pod 需要访问本地机房的数据库，但本地机房不需要主动访问 Pod。
    - (a) 为什么 Pod 会把子网 IP 用完？
@@ -384,3 +527,29 @@ EKS 默认用 **Amazon VPC CNI**：**每个 Pod 都直接拿一个 VPC 子网里
 - R1.（W8-1 Q2 理由有误）SNS 能不能按消息内容过滤？Amazon Data Firehose 能直接用哪几种数据源？
 - R2.（W8-1 Q3(b) 没答到点）用 SQS 触发 Lambda 并且要限制处理速度时，为什么优先用 SQS 事件源的「最大并发」，而不是只靠预留并发？
 - R3.（W8-1 R2 没乘 80%）50 TB 数据，500 Mbps 专线，按 80% 利用率算，纯在线传输大约要多少天？写出算式。
+
+**W8-3 检查题（2026-12-19 出）**
+
+1. 一家公司在中央数据账户里建了数据湖（S3 + Glue Data Catalog），有 20 个分析团队分布在不同的 AWS 账户。要求：所有团队都看不到 `customers` 表里的身份证号、电话号码列；APAC 团队只能看到 `region = 'APAC'` 的行；以后每个月会新增几十张表，授权不能每次都手工逐表配置；数据不能复制到各团队账户。
+   - (a) 用什么服务、哪几种功能分别满足「隐藏列」「只看某些行」「新表自动生效」？
+   - (b) 跨账户怎么让分析团队查到数据？团队成员需要直接拥有 S3 桶的读权限吗？为什么？
+   - (c) 为什么只用 S3 桶策略 + IAM 做不到这些要求？
+2. 某公司在普通 S3 桶上用 Parquet 文件存了 3 年的用户行为数据，按天分区。现在法务要求：收到用户的删除请求后 30 天内，要从数据湖里删掉该用户的所有记录。另外，数据工程团队抱怨每天的小文件太多，查询越来越慢，他们不想再自己写和维护合并作业。
+   - (a) 为什么现在的 Parquet + 按天分区的结构很难满足删除要求？
+   - (b) 换成什么表格式能解决？删除时用什么语句？
+   - (c) 怎么同时解决「小文件」和「不想维护」的问题？它自动帮你做了哪几件事？
+3. 一个电商平台的订单库是 Aurora MySQL。现在每天晚上跑一个 Glue 作业，把数据导到 Redshift，报表要等到第二天才能看到。管理层要求看板延迟降到几分钟以内，并且不想再维护 ETL 管道。另外，风控团队在另一个 AWS 账户有自己的 Redshift Serverless，也要实时查询这份订单数据，但不允许再复制一份。
+   - (a) 订单数据怎么近实时进 Redshift？
+   - (b) 风控团队怎么查询？
+   - (c) 有人提议用 Athena 联合查询直接查 Aurora 来做看板，为什么不合适？
+4. 下面四个场景分别选 Athena、EMR、AppFlow、Amazon Data Firehose 中的哪一个？每个说一句理由。
+   - a. 每天把 Salesforce 和 Zendesk 的数据拉到 S3，不写代码
+   - b. 安全团队每月几次临时查询 S3 上的 CloudTrail 日志，希望按查询量付费、不维护任何集群
+   - c. 网站点击流要近实时写进 Iceberg 表，不写消费程序
+   - d. 一个 7×24 运行的 Spark 和 Flink 混合计算平台，要用自定义的开源组件版本，大量使用 Spot 实例降低成本
+
+**同时出的复习题**
+
+- R1.（W8-1 Q3(b)、W8-2 R2 连续两次没答到点）一个 SQS 队列触发 Lambda，函数设了预留并发 = 5，队列配了 DLQ（`maxReceiveCount = 3`）。高峰时发现很多**格式完全正确**的消息进了 DLQ。原因是什么？怎么改？请把整条因果链写出来。
+- R2.（W8-2 Q4 D 漏了硬伤）VPC 对等连接、Transit Gateway、PrivateLink、VPC Lattice，哪几个在 CIDR 重叠时还能用？不能用的分别是什么原因？
+- R3.（原定 W9 抽查）一个开发者的 IAM 策略允许 `iam:*`，管理员给他设了一个权限边界，边界只允许 `s3:*` 和 `ec2:Describe*`。他能自己创建一个带 `AdministratorAccess` 的新角色并使用吗？管理员要怎么防止「用新建角色绕过边界」？
