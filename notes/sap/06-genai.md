@@ -1,6 +1,6 @@
 # 生成式 AI：Bedrock / RAG / Guardrails / AgentCore
 
-> SAP-C03 W9 · 2026-12-24（🚧 讲义已出，等作答）
+> SAP-C03 W9 · 2026-12-24（🚧 已看完第 1 节，从第 2 节继续；检查题未作答）
 > 内容按官方 Exam Guide 的 Skill 列表整理，**GenAI 不只在 D1，四个域都有**：
 >
 > | Skill | 考什么 | 本文 |
